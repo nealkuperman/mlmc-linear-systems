@@ -16,6 +16,9 @@ dependencies = [
 ngsolve = [
     "ngsolve>=6.2.2606",
 ]
+plotting = [
+    "matplotlib>=3.10",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -23,5 +26,6 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "ipykernel>=7.3.0",
     "pytest>=9.1.1",
 ]

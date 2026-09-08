@@ -5,11 +5,192 @@ import pytest
 
 from mlmc_linear_systems.linear_solver import solve_linear_system
 from mlmc_linear_systems.mlmc_runner import (
+    LevelResult,
+    MLMCResult,
     MLMCRunner,
     _make_sample_rng,
 )
 
 from .synthetic_model import SyntheticLinearModel
+
+
+def make_level_result(
+    *,
+    level: int,
+    fine_qois: tuple[float, ...],
+    coarse_qois: tuple[float, ...],
+) -> LevelResult:
+    """Create a level result for testing stored QoI calculations."""
+    return LevelResult(
+        level=level,
+        sample_count=len(fine_qois),
+        mean_correction=0.0,
+        sample_variance=0.0,
+        variance_of_mean=0.0,
+        mean_sample_cost=0.0,
+        total_sample_cost=0.0,
+        fine_qois=fine_qois,
+        coarse_qois=coarse_qois,
+    )
+
+
+def test_level_zero_result_uses_fine_qois_as_corrections():
+    """Interpret Q_0 samples as the level-zero corrections."""
+    result = make_level_result(
+        level=0,
+        fine_qois=(1.0, 2.0),
+        coarse_qois=(),
+    )
+
+    np.testing.assert_array_equal(
+        result.sample_corrections,
+        np.array([1.0, 2.0]),
+    )
+
+
+def test_positive_level_result_subtracts_coupled_qois():
+    """Calculate each positive-level correction from its QoI pair."""
+    result = make_level_result(
+        level=2,
+        fine_qois=(3.0, 6.0),
+        coarse_qois=(2.0, 2.5),
+    )
+
+    np.testing.assert_array_equal(
+        result.sample_corrections,
+        np.array([1.0, 3.5]),
+    )
+
+
+def test_level_result_calculates_running_mean_corrections():
+    """Calculate convergence data from the stored correction samples."""
+    result = make_level_result(
+        level=1,
+        fine_qois=(3.0, 6.0, 8.0),
+        coarse_qois=(2.0, 2.0, 5.0),
+    )
+
+    np.testing.assert_array_equal(
+        result.sample_numbers,
+        np.array([1, 2, 3]),
+    )
+    np.testing.assert_allclose(
+        result.running_mean_corrections,
+        np.array([1.0, 2.5, 8.0 / 3.0]),
+    )
+
+
+def test_mlmc_result_exposes_sample_corrections_by_level():
+    """Collect each correction level's samples without padding them."""
+    level_zero = make_level_result(
+        level=0,
+        fine_qois=(1.0, 2.0, 3.0),
+        coarse_qois=(),
+    )
+    level_one = make_level_result(
+        level=1,
+        fine_qois=(4.0, 5.0),
+        coarse_qois=(3.0, 3.5),
+    )
+    result = MLMCResult(
+        finest_level=1,
+        level_results=(level_zero, level_one),
+    )
+
+    corrections = result.sample_corrections_by_level
+
+    assert len(corrections) == 2
+    np.testing.assert_array_equal(
+        corrections[0],
+        np.array([1.0, 2.0, 3.0]),
+    )
+    np.testing.assert_array_equal(
+        corrections[1],
+        np.array([1.0, 1.5]),
+    )
+
+
+def test_mlmc_result_returns_sample_corrections_for_one_level():
+    """Select one correction history by its level number."""
+    result = MLMCResult(
+        finest_level=1,
+        level_results=(
+            make_level_result(
+                level=0,
+                fine_qois=(1.0, 2.0),
+                coarse_qois=(),
+            ),
+            make_level_result(
+                level=1,
+                fine_qois=(4.0, 5.0),
+                coarse_qois=(3.0, 3.5),
+            ),
+        ),
+    )
+
+    np.testing.assert_array_equal(
+        result.sample_corrections_for_level(1),
+        np.array([1.0, 1.5]),
+    )
+
+
+def test_mlmc_result_exposes_running_means_by_level():
+    """Expose per-level cumulative means for convergence plots."""
+    result = MLMCResult(
+        finest_level=1,
+        level_results=(
+            make_level_result(
+                level=0,
+                fine_qois=(1.0, 3.0),
+                coarse_qois=(),
+            ),
+            make_level_result(
+                level=1,
+                fine_qois=(4.0, 7.0),
+                coarse_qois=(3.0, 3.0),
+            ),
+        ),
+    )
+
+    running_means = result.running_mean_corrections_by_level
+
+    np.testing.assert_array_equal(
+        running_means[0],
+        np.array([1.0, 2.0]),
+    )
+    np.testing.assert_array_equal(
+        running_means[1],
+        np.array([1.0, 2.5]),
+    )
+    np.testing.assert_array_equal(
+        result.running_mean_corrections_for_level(1),
+        np.array([1.0, 2.5]),
+    )
+
+
+@pytest.mark.parametrize("correction_level", [-1, 2])
+def test_mlmc_result_rejects_unavailable_correction_level(
+    correction_level: int,
+):
+    """Reject a correction level outside the completed hierarchy."""
+    result = MLMCResult(
+        finest_level=1,
+        level_results=(
+            make_level_result(
+                level=0,
+                fine_qois=(1.0,),
+                coarse_qois=(),
+            ),
+            make_level_result(
+                level=1,
+                fine_qois=(2.0,),
+                coarse_qois=(1.0,),
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        result.sample_corrections_for_level(correction_level)
 
 
 def test_sample_rng_is_reproducible_for_one_task():
@@ -66,6 +247,40 @@ def test_fixed_run_defaults_to_the_model_finest_level():
         level_result.sample_count
         for level_result in result.level_results
     ) == (5, 3, 2)
+    assert all(
+        level_result.sample_corrections.size == 0
+        for level_result in result.level_results
+    )
+
+
+def test_fixed_run_optionally_stores_qois():
+    """Populate correction histories only when the runner requests them."""
+    runner = MLMCRunner(
+        SyntheticLinearModel(number_of_levels=3),
+        base_seed=123,
+        store_qois=True,
+    )
+
+    result = runner.run_fixed([5, 3, 2])
+
+    for level_result in result.level_results:
+        assert len(level_result.fine_qois) == level_result.sample_count
+        if level_result.level == 0:
+            assert level_result.coarse_qois == ()
+        else:
+            assert (
+                len(level_result.coarse_qois)
+                == level_result.sample_count
+            )
+
+        assert np.isclose(
+            level_result.sample_corrections.mean(),
+            level_result.mean_correction,
+        )
+        assert np.isclose(
+            level_result.running_mean_corrections[-1],
+            level_result.mean_correction,
+        )
 
 
 def test_fixed_run_can_target_a_lower_finest_level():
@@ -201,6 +416,37 @@ def test_add_samples_allows_zeros_and_continues_sample_streams():
         assert np.isclose(
             incremental.sample_variance,
             one_shot.sample_variance,
+        )
+
+
+def test_add_samples_appends_qois_without_changing_prior_result():
+    """Extend stored histories while preserving an earlier snapshot."""
+    model = SyntheticLinearModel(number_of_levels=2)
+    runner = MLMCRunner(
+        model,
+        base_seed=456,
+        store_qois=True,
+    )
+    initial_result = runner.run_fixed([2, 2])
+
+    updated_result = runner.add_samples([1, 0])
+
+    assert len(initial_result.level_results[0].fine_qois) == 2
+    assert len(updated_result.level_results[0].fine_qois) == 3
+    assert len(updated_result.level_results[1].fine_qois) == 2
+    np.testing.assert_array_equal(
+        initial_result.sample_corrections_for_level(0),
+        updated_result.sample_corrections_for_level(0)[:2],
+    )
+
+
+def test_runner_rejects_nonboolean_qoi_storage_policy():
+    """Require an explicit boolean QoI storage policy."""
+    with pytest.raises(TypeError, match="store_qois must be a boolean"):
+        MLMCRunner(
+            SyntheticLinearModel(number_of_levels=1),
+            base_seed=123,
+            store_qois=1,
         )
 
 

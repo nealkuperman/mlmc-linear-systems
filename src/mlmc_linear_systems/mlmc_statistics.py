@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from math import isfinite
 
+import numpy as np
+
 from .mlmc_correction import SampleCorrection
 
 
@@ -66,15 +68,26 @@ class RunningStatistics:
 
 @dataclass
 class LevelStatistics:
-    """Correction and cost statistics for one MLMC level."""
+    """Correction, cost, and optional QoI data for one MLMC level."""
 
     level: int
+    store_qois: bool = False
 
     correction: RunningStatistics = field(
         default_factory=RunningStatistics
     )
     cost: RunningStatistics = field(
         default_factory=RunningStatistics
+    )
+    _fine_qois: list[float] = field(
+        default_factory=list,
+        init=False,
+        repr=False,
+    )
+    _coarse_qois: list[float] = field(
+        default_factory=list,
+        init=False,
+        repr=False,
     )
 
     def __post_init__(self) -> None:
@@ -100,6 +113,35 @@ class LevelStatistics:
 
         self.correction.update(sample.value)
         self.cost.update(sample.elapsed_time)
+
+        if self.store_qois:
+            self._fine_qois.append(sample.fine_qoi)
+            if sample.coarse_qoi is not None:
+                self._coarse_qois.append(sample.coarse_qoi)
+
+    @property
+    def fine_qois(self) -> tuple[float, ...]:
+        """Return the stored fine QoIs in sample order."""
+        return tuple(self._fine_qois)
+
+    @property
+    def coarse_qois(self) -> tuple[float, ...]:
+        """Return the stored coarse QoIs in sample order."""
+        return tuple(self._coarse_qois)
+
+    @property
+    def sample_corrections(self) -> np.ndarray:
+        """Return the stored level corrections as a NumPy array."""
+        fine_qois = np.asarray(self._fine_qois, dtype=float)
+
+        if self.level == 0:
+            return fine_qois
+
+        coarse_qois = np.asarray(
+            self._coarse_qois,
+            dtype=float,
+        )
+        return fine_qois - coarse_qois
 
     @property
     def sample_count(self) -> int:

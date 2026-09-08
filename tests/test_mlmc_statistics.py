@@ -131,6 +131,61 @@ def test_level_statistics_track_corrections_and_costs():
     assert statistics.variance_of_mean == 2.25
     assert statistics.mean_sample_cost == 0.5
     assert statistics.total_sample_cost == 1.0
+    assert statistics.fine_qois == ()
+    assert statistics.coarse_qois == ()
+    np.testing.assert_array_equal(
+        statistics.sample_corrections,
+        np.array([], dtype=float),
+    )
+
+
+def test_level_statistics_optionally_store_qois():
+    """Store lightweight fine and coarse QoIs in sample order."""
+    statistics = LevelStatistics(level=1, store_qois=True)
+    samples = (
+        make_sample_correction(
+            fine_level=1,
+            fine_qoi=3.0,
+            coarse_qoi=2.0,
+            elapsed_time=0.25,
+        ),
+        make_sample_correction(
+            fine_level=1,
+            fine_qoi=6.0,
+            coarse_qoi=2.5,
+            elapsed_time=0.75,
+        ),
+    )
+
+    for sample in samples:
+        statistics.update(sample)
+
+    assert statistics.fine_qois == (3.0, 6.0)
+    assert statistics.coarse_qois == (2.0, 2.5)
+    np.testing.assert_array_equal(
+        statistics.sample_corrections,
+        np.array([1.0, 3.5]),
+    )
+
+
+def test_level_zero_has_no_stored_coarse_qois():
+    """Keep the coarse history empty when level zero has no coarse solve."""
+    statistics = LevelStatistics(level=0, store_qois=True)
+    sample = make_sample_correction(
+        fine_level=0,
+        fine_qoi=1.5,
+        coarse_qoi=None,
+        elapsed_time=0.25,
+    )
+
+    statistics.update(sample)
+
+    assert statistics.fine_qois == (1.5,)
+    assert statistics.coarse_qois == ()
+    np.testing.assert_array_equal(
+        statistics.sample_corrections,
+        np.array([1.5]),
+    )
 
 
 def test_level_statistics_reject_negative_levels():
@@ -178,7 +233,7 @@ def test_level_statistics_reject_invalid_elapsed_time(
 
 def test_level_statistics_do_not_retain_solution_arrays():
     """Release large solve outputs after their scalar data are consumed."""
-    statistics = LevelStatistics(level=0)
+    statistics = LevelStatistics(level=0, store_qois=True)
     solution = np.ones(100)
     solution_reference = weakref.ref(solution)
     sample = make_sample_correction(
@@ -197,3 +252,4 @@ def test_level_statistics_do_not_retain_solution_arrays():
     assert solution_reference() is None
     assert statistics.mean_correction == 1.0
     assert statistics.mean_sample_cost == 0.25
+    assert statistics.fine_qois == (1.0,)

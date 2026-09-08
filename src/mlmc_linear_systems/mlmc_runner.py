@@ -36,7 +36,7 @@ def _make_sample_rng(
 
 @dataclass(frozen=True)
 class LevelResult:
-    """Immutable scalar snapshot of one correction level."""
+    """Immutable statistics and optional QoI data for one level."""
 
     level: int
     sample_count: int
@@ -45,6 +45,36 @@ class LevelResult:
     variance_of_mean: float
     mean_sample_cost: float
     total_sample_cost: float
+    fine_qois: tuple[float, ...] = ()
+    coarse_qois: tuple[float, ...] = ()
+
+    @property
+    def sample_corrections(self) -> np.ndarray:
+        """Return the stored level corrections as a NumPy array."""
+        fine_qois = np.asarray(self.fine_qois, dtype=float)
+
+        if self.level == 0:
+            return fine_qois
+
+        coarse_qois = np.asarray(
+            self.coarse_qois,
+            dtype=float,
+        )
+        return fine_qois - coarse_qois
+
+    @property
+    def sample_numbers(self) -> np.ndarray:
+        """Return one-based sample numbers for the stored QoIs."""
+        return np.arange(1, len(self.fine_qois) + 1)
+
+    @property
+    def running_mean_corrections(self) -> np.ndarray:
+        """Return the cumulative mean correction after each sample."""
+        corrections = self.sample_corrections
+        if corrections.size == 0:
+            return corrections
+
+        return np.cumsum(corrections) / self.sample_numbers
 
 
 @dataclass(frozen=True)
@@ -53,6 +83,58 @@ class MLMCResult:
 
     finest_level: int
     level_results: tuple[LevelResult, ...]
+
+    @property
+    def sample_corrections_by_level(
+        self,
+    ) -> tuple[np.ndarray, ...]:
+        """Return the stored sample corrections for every level."""
+        return tuple(
+            result.sample_corrections
+            for result in self.level_results
+        )
+
+    def sample_corrections_for_level(
+        self,
+        correction_level: int,
+    ) -> np.ndarray:
+        """Return the stored sample corrections for one level."""
+        if isinstance(correction_level, bool) or not isinstance(
+            correction_level,
+            Integral,
+        ):
+            raise TypeError("correction_level must be an integer.")
+
+        correction_level = int(correction_level)
+        if correction_level < 0 or correction_level > self.finest_level:
+            raise ValueError(
+                "correction_level must be between 0 and "
+                f"{self.finest_level}."
+            )
+
+        return self.level_results[
+            correction_level
+        ].sample_corrections
+
+    @property
+    def running_mean_corrections_by_level(
+        self,
+    ) -> tuple[np.ndarray, ...]:
+        """Return cumulative mean corrections for every level."""
+        return tuple(
+            result.running_mean_corrections
+            for result in self.level_results
+        )
+
+    def running_mean_corrections_for_level(
+        self,
+        correction_level: int,
+    ) -> np.ndarray:
+        """Return cumulative mean corrections for one level."""
+        self.sample_corrections_for_level(correction_level)
+        return self.level_results[
+            int(correction_level)
+        ].running_mean_corrections
 
     @property
     def estimate(self) -> float:
@@ -105,8 +187,9 @@ class MLMCRunner(Generic[RandomnessT, ModelInputT]):
         *,
         base_seed: int,
         solver: SystemSolver = solve_linear_system,
+        store_qois: bool = False,
     ) -> None:
-        """Store the model, base seed, and configured system solver."""
+        """Store the model, RNG seed, solver, and QoI storage policy."""
 
         number_of_levels = model.number_of_levels
         if (
@@ -129,9 +212,13 @@ class MLMCRunner(Generic[RandomnessT, ModelInputT]):
         if not callable(solver):
             raise TypeError("solver must be callable.")
 
+        if not isinstance(store_qois, bool):
+            raise TypeError("store_qois must be a boolean.")
+
         self._model = model
         self._base_seed = int(base_seed)
         self._solver = solver
+        self._store_qois = store_qois
         self._level_statistics = []
         self._finest_level = None
 
@@ -235,7 +322,10 @@ class MLMCRunner(Generic[RandomnessT, ModelInputT]):
         """Create empty statistics for a new active hierarchy."""
         self._finest_level = finest_level
         self._level_statistics = [
-            LevelStatistics(level=level)
+            LevelStatistics(
+                level=level,
+                store_qois=self._store_qois,
+            )
             for level in range(finest_level + 1)
         ]
 
@@ -287,6 +377,8 @@ class MLMCRunner(Generic[RandomnessT, ModelInputT]):
                 variance_of_mean=statistics.variance_of_mean,
                 mean_sample_cost=statistics.mean_sample_cost,
                 total_sample_cost=statistics.total_sample_cost,
+                fine_qois=statistics.fine_qois,
+                coarse_qois=statistics.coarse_qois,
             )
             for statistics in self._level_statistics
         )
