@@ -1,5 +1,6 @@
-from scipy import sparse
 import ngsolve as ng
+from scipy import sparse
+
 
 def ng_matrix_to_csr(
     matrix: ng.BaseMatrix,

@@ -1,10 +1,11 @@
-"""This module provides functions to adapt NGSolve finite element levels to the core solver interface
-used throughout the mlmc-linear-systems package.
+"""Adapt NGSolve finite-element levels to the core solver interface.
 
-These adaptor functions convert NGSolve-specific data structures into a generic LinearSystem,
-enabling the MLMC runner to assemble and solve linear systems for each multilevel correction.
-This decouples finite element assembly from solution, allowing flexible solver and MLMC pipelines.
+The functions convert NGSolve-specific data structures into a generic
+``LinearSystem``. This decouples finite-element assembly from the solver and
+MLMC orchestration layers.
 """
+
+from typing import Literal
 
 import ngsolve as ng
 import numpy as np
@@ -14,8 +15,13 @@ from ...linear_solver import LinearSystem
 from .level import Level
 
 
+InitialGuessPolicy = Literal["zero", "current"]
+
+
 def build_free_dof_linear_system(
     level: Level,
+    *,
+    initial_guess_policy: InitialGuessPolicy = "zero",
 ) -> LinearSystem:
     """Build the core linear system for the level's free DOFs.
 
@@ -25,15 +31,23 @@ def build_free_dof_linear_system(
         NGSolve finite-element level containing the assembled bilinear
         form, assembled linear form, free and fixed DOF indices, configured
         Dirichlet values, and the grid function used for solution storage.
+    initial_guess_policy
+        ``"zero"`` creates a deterministic zero initial guess. ``"current"``
+        copies the current free entries of ``level.gfu`` and therefore enables
+        an explicit warm start.
 
     Returns
     -------
     LinearSystem
         Reduced system whose matrix is the free-free block ``A_FF``, whose
-        right-hand side is ``f_F - A_FD g_D``, and whose initial guess is a
-        copy of the current free entries of ``level.gfu``. The matrix is a
-        SciPy CSR matrix, and all vectors use the ordering in
-        ``level.free_ids``.
+        right-hand side is ``f_F - A_FD g_D``. Its initial guess follows
+        ``initial_guess_policy``. The matrix is a SciPy CSR matrix, and all
+        vectors use the ordering in ``level.free_ids``.
+
+    Raises
+    ------
+    ValueError
+        If ``initial_guess_policy`` is not ``"zero"`` or ``"current"``.
 
     Notes
     -----
@@ -48,10 +62,15 @@ def build_free_dof_linear_system(
     ``f - A @ boundary_lift`` and selecting its free entries produces
     ``f_F - A_FD g_D`` without explicitly forming ``A_FD``.
 
-    This function does not modify ``level.gfu``. Both the right-hand side and
-    initial guess are copied so the returned system does not retain writable
-    views into NGSolve vectors.
+    This function does not modify ``level.gfu``. The right-hand side and any
+    current-state initial guess are copied so the returned system does not
+    retain writable views into NGSolve vectors.
     """
+    if initial_guess_policy not in ("zero", "current"):
+        raise ValueError(
+            "initial_guess_policy must be 'zero' or 'current'."
+        )
+
     bilinear = level.A_csr
     right_hand_side = level.f.vec.FV().NumPy().copy()
 
@@ -66,7 +85,11 @@ def build_free_dof_linear_system(
     free_right_hand_side = np.asarray(
         corrected_right_hand_side[free_ids]
     ).copy()
-    initial_guess = level.gfu.vec.FV().NumPy()[free_ids].copy()
+    current_free_values = level.gfu.vec.FV().NumPy()[free_ids]
+    if initial_guess_policy == "zero":
+        initial_guess = np.zeros_like(current_free_values)
+    else:
+        initial_guess = current_free_values.copy()
 
     return LinearSystem(
         A=free_bilinear,

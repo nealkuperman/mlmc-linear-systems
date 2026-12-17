@@ -30,3 +30,6 @@ htmlcov/
 
 # scratch files
 scratch/
+
+# output files
+output/

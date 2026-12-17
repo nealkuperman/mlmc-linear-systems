@@ -88,7 +88,7 @@ def apply_dirichlet(
     """Write Dirichlet ``values`` into the ``fixed_ids`` entries of ``vector``.
 
     Generic, stateless helper: it does not know about any FE level, it only
-    pins the given indices of a vector to the given values. 
+    pins the given indices of a vector to the given values.
 
     Parameters
     ----------
@@ -187,11 +187,35 @@ class Level:
         compare=False,
     )
 
+    def __post_init__(self) -> None:
+        """Validate optional adjacent-level transfer operators."""
+        if (self.P is None) != (self.PT is None):
+            raise ValueError(
+                "P and PT must either both be provided or both be None."
+            )
+        if self.P is None or self.PT is None:
+            return
+
+        prolongation_shape = self.P.shape
+        restriction_shape = self.PT.shape
+        if prolongation_shape[0] != self.ndof:
+            raise ValueError(
+                "P must have one row per DOF in the level FESpace; "
+                f"expected {self.ndof} rows, but received shape "
+                f"{prolongation_shape}."
+            )
+        if restriction_shape != prolongation_shape[::-1]:
+            raise ValueError(
+                "PT must have the transposed shape of P; expected "
+                f"{prolongation_shape[::-1]}, but received "
+                f"{restriction_shape}."
+            )
+
     @staticmethod
-    def transfer_available(
+    def has_coarser_mesh_level(
         fes: ng.FESpace,
     ) -> bool:
-        """Return whether a coarser mesh level is available for transfer."""
+        """Return whether the mesh contains an earlier refinement level."""
         return fes.mesh.levels > 1
 
     @classmethod
@@ -205,28 +229,26 @@ class Level:
         P: ng.BaseMatrix | None = None,
         PT: ng.BaseMatrix | None = None,
         gfu: ng.GridFunction | None = None,
-        build_prolongation: bool = True,
+        build_prolongation: bool = False,
         dirichlet_value: DirichletValue = 0.0,
         dirichlet: str = "",
     ) -> "Level":
         """Construct one level from assembled NGSolve forms.
 
-        When ``P`` is supplied or built automatically, its transpose is
-        used as ``PT`` unless a restriction is supplied.
+        When ``P`` is supplied, its transpose is used as ``PT`` unless a
+        restriction is supplied. Automatic prolongation construction is
+        reserved for a future transfer API and is not currently implemented.
         """
+        if build_prolongation:
+            raise NotImplementedError(
+                "Automatic prolongation construction is not yet implemented. "
+                "Supply P and PT explicitly or use build_hierarchy()."
+            )
+
         if gfu is None:
             gfu = ng.GridFunction(fes)
 
         free_ids, fixed_ids = get_free_fixed_ids(fes)
-
-        if (
-            P is None
-            and build_prolongation
-            and cls.transfer_available(fes)
-        ):
-            P = fes.Prolongation().CreateMatrix(
-                fes.mesh.levels - 1
-            )
 
         if PT is None and P is not None:
             PT = P.CreateTranspose()
@@ -251,6 +273,11 @@ class Level:
         return int(self.fes.ndof)
 
     @property
+    def has_transfer(self) -> bool:
+        """Return whether this level stores both adjacent-level transfers."""
+        return self.P is not None and self.PT is not None
+
+    @property
     def A_csr(self) -> sparse.csr_matrix:
         """Return and cache the level operator in SciPy CSR format."""
         if self._A_csr is None:
@@ -260,6 +287,24 @@ class Level:
     def refresh(self) -> None:
         """Clear data cached from the assembled bilinear form."""
         self._A_csr = None
+
+    def reassemble_operator(self) -> None:
+        """Reassemble the bilinear form and invalidate its CSR conversion.
+
+        Use this after mutating a sample-dependent coefficient function
+        referenced by the bilinear form. The linear form and its assembled
+        vector are not modified.
+        """
+        self.refresh()
+        self.a.Assemble()
+
+    def reassemble_right_hand_side(self) -> None:
+        """Reassemble the linear form from its current integrator data.
+
+        This reconstructs ``f.vec`` and therefore replaces values previously
+        written directly into that vector.
+        """
+        self.f.Assemble()
 
     def dirichlet_ids(self, name: str) -> np.ndarray:
         """Return the fixed DOF indices on a named boundary."""
